@@ -17,23 +17,34 @@ trap 'rm -f "$log_file"' EXIT
 
 ETHMON_NO_MAIN=1 ETHMON_LOG="$log_file" source "$repo_root/ethernet-monitor.sh"
 unsetopt nounset
+# The daemon runs without errexit, and notify() returns 1 for a deferred banner.
+unsetopt errexit
 
 failures=0
 MOCK_TIME=1000
 MOCK_HID_IDLE=1
 MOCK_DISPLAY_ON=true
+MOCK_CONSOLE_UID=501
+MOCK_DELIVERY_WORKS=true
 MOCK_IFACE="status: inactive"
 MOCK_RECOVERY_WORKS=false
 
 ifconfig()             { :; }
 get_iface_status()     { print -r -- "$MOCK_IFACE"; }
 get_hid_idle_seconds() { print -r -- "$MOCK_HID_IDLE"; }
+get_console_uid()      { print -r -- "$MOCK_CONSOLE_UID"; }
 is_display_on()        { [[ "$MOCK_DISPLAY_ON" == true ]]; }
 fresh_epoch()          { print -r -- "$MOCK_TIME"; }
 sleep()                { :; }
 interruptible_sleep()  { :; }
 rotate_log()           { :; }
-_deliver_notify()      { log_msg "[NOTIFY-DELIVERED] $1"; }
+
+# Replace only osascript's launcher, so the real _deliver_notify() decides
+# whether anything is shown. Arguments: asuser <uid> osascript - <msg> <sound>.
+launchctl() {
+    [[ "$MOCK_DELIVERY_WORKS" == true ]] || { print "mock osascript error"; return 1; }
+    _real_log_msg "[NOTIFY-DELIVERED] $5"
+}
 
 # attempt_recovery() calls ifconfig in a command substitution, where a mock could
 # not change MOCK_IFACE; apply a successful reset on the log line preceding it.
@@ -145,6 +156,60 @@ step 40 1
 assert_count "6. display on — deferred banner delivered" 1 "$GAVE_UP_BANNER"
 for i in {1..3}; do away_and_back; done
 assert_count "6. deferred banner is not repeated" 1 "$GAVE_UP_BANNER"
+
+# --- 7: link drops at the login window → banner waits for the login --------
+unplug_adapter
+MOCK_IFACE="status: active"
+step 40 1
+MOCK_CONSOLE_UID=0
+MOCK_IFACE="status: inactive"
+for i in {1..3}; do step 40 1; done
+assert_count "7. login window — nothing shown" 0 "$GAVE_UP_BANNER"
+MOCK_CONSOLE_UID=501
+step 40 1
+assert_count "7. after login — banner delivered" 1 "$GAVE_UP_BANNER"
+for i in {1..3}; do away_and_back; done
+assert_count "7. after login — not repeated" 1 "$GAVE_UP_BANNER"
+
+# --- 8: link recovers before anybody logs in → no outdated banner ----------
+unplug_adapter
+MOCK_IFACE="status: active"
+step 40 1
+MOCK_CONSOLE_UID=""
+MOCK_IFACE="status: inactive"
+for i in {1..3}; do step 40 1; done
+MOCK_IFACE="status: active"
+step 40 1
+MOCK_CONSOLE_UID=501
+for i in {1..2}; do step 40 1; done
+assert_count "8. recovered before login — no banner" 0 "$GAVE_UP_BANNER"
+
+# --- 9: macOS rejects the banner → not counted, shown on the next return ---
+unplug_adapter
+MOCK_IFACE="status: active"
+step 40 1
+MOCK_DELIVERY_WORKS=false
+MOCK_IFACE="status: inactive"
+for i in {1..3}; do step 40 1; done
+MOCK_DELIVERY_WORKS=true
+for i in {1..3}; do away_and_back; done
+assert_count "9. failed delivery — shown once on the next return" 1 "$GAVE_UP_BANNER"
+
+# --- 10: daemon starts with adapter but no cable, cable plugged in later ---
+unplug_adapter
+first_link_up=true
+MOCK_IFACE="status: inactive"
+for i in {1..3}; do step 40 1; done
+MOCK_IFACE="status: active"
+step 40 1
+assert_count "10. cable plugged in after daemon start — announced" 1 "[NOTIFY-DELIVERED] $MSG_CONNECTED"
+
+# --- 11: link comes up right after daemon start → stays silent -------------
+unplug_adapter
+first_link_up=true
+MOCK_IFACE="status: active"
+step 40 1
+assert_count "11. ordinary boot — silent" 0 "[NOTIFY-DELIVERED]"
 
 if (( failures > 0 )); then
     print -- "$failures test(s) FAILED"

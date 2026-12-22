@@ -61,6 +61,8 @@ chmod +x "$shim_dir/ifconfig"
 
 ETHMON_NO_MAIN=1 ETHMON_LOG="$log_file" source "$repo_root/ethernet-monitor.sh"
 unsetopt nounset
+# The daemon runs without errexit, and notify() returns 1 for a deferred banner.
+unsetopt errexit
 
 # ethernet-monitor.sh rewrites PATH on source; prepend the shim afterwards so
 # attempt_recovery() finds our fake ifconfig first.
@@ -109,6 +111,7 @@ arm_recovery_success() {
 }
 
 get_hid_idle_seconds() { echo "$MOCK_HID_IDLE"; }
+get_console_uid()      { echo 501; }
 is_display_on()        { [[ "$MOCK_DISPLAY_ON" == true ]]; }
 fresh_epoch()          { echo "$MOCK_TIME"; }
 refresh_epoch()        { :; }

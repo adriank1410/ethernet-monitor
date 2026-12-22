@@ -199,6 +199,13 @@ get_console_uid() {
     _extract_console_uid "$console_info"
 }
 
+# Returns 0 if a user is logged in at the console, 1 at the login window.
+has_console_user() {
+    local console_uid
+    console_uid=$(get_console_uid) || return 1
+    [[ -n "$console_uid" && "$console_uid" != "0" ]]
+}
+
 # Returns 0 if the display is currently powered on, 1 if off.
 # IODisplayWrangler CurrentPowerState: 4 = on.
 # If ioreg fails or class not found, assumes display is on (don't suppress).
@@ -263,11 +270,12 @@ _pending_is_stale() {
     fi
 }
 
+# Returns 0 only if the notification was handed over to macOS.
 _deliver_notify() {
     local msg="$1" sound="${2:-Glass}"
     local console_uid
-    console_uid=$(get_console_uid) || return
-    [[ -z "$console_uid" || "$console_uid" == "0" ]] && return
+    console_uid=$(get_console_uid) || return 1
+    [[ -z "$console_uid" || "$console_uid" == "0" ]] && return 1
 
     local output
     if ! output=$(launchctl asuser "$console_uid" /usr/bin/osascript - "$msg" "$sound" <<'APPLESCRIPT' 2>&1
@@ -277,9 +285,12 @@ end run
 APPLESCRIPT
     ); then
         log_msg "[WARN] Notification failed: ${output:0:200}"
+        return 1
     fi
+    return 0
 }
 
+# Returns 0 if the notification was delivered now, 1 if deferred or failed.
 notify() {
     local msg="$1" sound="${2:-Glass}"
     # Classify: link_down and gave_up are bad news, everything else is good
@@ -293,7 +304,7 @@ notify() {
         pending_notify_msg="$msg"
         pending_notify_sound="$sound"
         pending_is_good_news=$is_good
-        return
+        return 1
     fi
     # Suppress when display is off (DarkWake, display sleep, lid closed)
     if ! is_display_on; then
@@ -301,14 +312,22 @@ notify() {
         pending_notify_msg="$msg"
         pending_notify_sound="$sound"
         pending_is_good_news=$is_good
-        return
+        return 1
+    fi
+    # Hold back at the login window — deliver once somebody logs in
+    if ! has_console_user; then
+        log_msg "[SUPPRESSED] $msg (no user logged in)"
+        pending_notify_msg="$msg"
+        pending_notify_sound="$sound"
+        pending_is_good_news=$is_good
+        return 1
     fi
     pending_notify_msg=""
     pending_notify_sound=""
     _deliver_notify "$msg" "$sound"
 }
 
-# Record that the gave-up banner was actually delivered (not merely queued).
+# Record that the gave-up banner was actually delivered (not deferred or failed).
 _mark_gave_up_delivered() {
     local hid_idle
     hid_idle=$(get_hid_idle_seconds)
@@ -340,9 +359,11 @@ notify_gave_up() {
         log_msg "[QUIET] Outage already announced — not notifying again"
         return
     fi
-    notify "$MSG_GAVE_UP" "Basso"
-    # Non-empty pending means notify() deferred it; counted when delivered.
-    [[ -z "$pending_notify_msg" ]] && _mark_gave_up_delivered
+    # A deferred banner is counted when it is delivered; a failed one is not
+    # counted at all, so the next user return can try again.
+    if notify "$MSG_GAVE_UP" "Basso"; then
+        _mark_gave_up_delivered
+    fi
 }
 
 get_iface_status() {
@@ -411,6 +432,9 @@ attempt_recovery() {
         log_msg "[GAVE UP] Auto-recovery failed ${MAX_RECOVERY_ATTEMPTS}x — stopping retries until link, adapter, or user wake"
         notify_gave_up
         prev_hid_idle=0
+        # The link was observed to be down, so its first appearance after daemon
+        # start is no longer a routine boot-time link-up — announce it.
+        first_link_up=false
     else
         log_msg "[FAILED] Recovery attempt $recovery_failures/$MAX_RECOVERY_ATTEMPTS failed"
     fi
@@ -487,15 +511,17 @@ run_iteration() {
         local pending_now
         pending_now=$(fresh_epoch)
         if (( wake_settle_until == 0 || pending_now >= wake_settle_until )); then
-            if is_display_on; then
+            if is_display_on && has_console_user; then
                 if [[ "$pending_is_good_news" == true ]]; then
                     log_msg "[DROPPED] Good-news pending not needed: $pending_notify_msg"
                 elif _pending_is_stale; then
                     log_msg "[STALE] Skipping outdated: $pending_notify_msg"
                 else
                     log_msg "[DEFERRED] Delivering: $pending_notify_msg"
-                    _deliver_notify "$pending_notify_msg" "$pending_notify_sound"
-                    [[ "$pending_notify_msg" == "$MSG_GAVE_UP" ]] && _mark_gave_up_delivered
+                    if _deliver_notify "$pending_notify_msg" "$pending_notify_sound" \
+                        && [[ "$pending_notify_msg" == "$MSG_GAVE_UP" ]]; then
+                        _mark_gave_up_delivered
+                    fi
                 fi
                 pending_notify_msg=""
                 pending_notify_sound=""
