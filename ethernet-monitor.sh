@@ -156,6 +156,8 @@ pending_is_good_news=true
 prev_hid_idle=0
 last_user_wake_reset_at=0
 last_hid_poll_at=0
+gave_up_banners=0        # "replug the adapter" banners delivered in this outage
+gave_up_acknowledged=false  # one of them was delivered while the user was present
 boot_info=$(sysctl -n kern.boottime 2>/dev/null) || boot_info=""
 boot_sec=$(_extract_boot_sec "$boot_info") || boot_sec=0
 # Ensure boot_sec is numeric; default to 0 if empty/non-numeric
@@ -306,6 +308,43 @@ notify() {
     _deliver_notify "$msg" "$sound"
 }
 
+# Record that the gave-up banner was actually delivered (not merely queued).
+_mark_gave_up_delivered() {
+    local hid_idle
+    hid_idle=$(get_hid_idle_seconds)
+    (( ++gave_up_banners ))
+    if [[ -n "$hid_idle" ]] && (( hid_idle <= HID_IDLE_AWAY_THRESHOLD )); then
+        gave_up_acknowledged=true
+    fi
+}
+
+# A new outage may be announced again. Call when the link returns or the
+# adapter is unplugged.
+reset_gave_up_banners() {
+    gave_up_banners=0
+    gave_up_acknowledged=false
+}
+
+# Tell the user that recovery failed — at most once per outage, plus one
+# reminder if the first banner appeared while they were away. Recovery is
+# retried on every user return, so without this limit each return to the
+# keyboard would produce another identical banner.
+# A link that was never active since the adapter was plugged in most likely has
+# no cable; nothing was lost, so there is nothing to announce.
+notify_gave_up() {
+    if [[ "$link_ever_active" == false ]]; then
+        log_msg "[QUIET] No link since adapter appeared (no cable?) — not notifying"
+        return
+    fi
+    if [[ "$gave_up_acknowledged" == true ]] || (( gave_up_banners >= 2 )); then
+        log_msg "[QUIET] Outage already announced — not notifying again"
+        return
+    fi
+    notify "$MSG_GAVE_UP" "Basso"
+    # Non-empty pending means notify() deferred it; counted when delivered.
+    [[ -z "$pending_notify_msg" ]] && _mark_gave_up_delivered
+}
+
 get_iface_status() {
     ifconfig "$IFACE" 2>/dev/null
 }
@@ -362,13 +401,15 @@ attempt_recovery() {
         log_msg "[RECOVERED] ifconfig reset worked"
         notify "$MSG_RECOVERED_IFCONFIG" "Glass"
         recovery_failures=0
+        link_ever_active=true
+        reset_gave_up_banners
         return 0
     fi
 
     (( recovery_failures++ ))
     if (( recovery_failures >= MAX_RECOVERY_ATTEMPTS )); then
         log_msg "[GAVE UP] Auto-recovery failed ${MAX_RECOVERY_ATTEMPTS}x — stopping retries until link, adapter, or user wake"
-        notify "$MSG_GAVE_UP" "Basso"
+        notify_gave_up
         prev_hid_idle=0
     else
         log_msg "[FAILED] Recovery attempt $recovery_failures/$MAX_RECOVERY_ATTEMPTS failed"
@@ -428,6 +469,7 @@ run_iteration() {
             pending_notify_msg=""
             pending_notify_sound=""
             prev_hid_idle=0
+            reset_gave_up_banners
         elif (( now_poll > 0 && boot_sec > 0 && now_poll - boot_sec > BOOT_GRACE )); then
             # System uptime beyond BOOT_GRACE without ever seeing adapter — not early boot
             first_link_up=false
@@ -453,6 +495,7 @@ run_iteration() {
                 else
                     log_msg "[DEFERRED] Delivering: $pending_notify_msg"
                     _deliver_notify "$pending_notify_msg" "$pending_notify_sound"
+                    [[ "$pending_notify_msg" == "$MSG_GAVE_UP" ]] && _mark_gave_up_delivered
                 fi
                 pending_notify_msg=""
                 pending_notify_sound=""
@@ -496,6 +539,7 @@ run_iteration() {
             appeared_via_wake=false
             recovery_failures=0
             prev_hid_idle=0
+            reset_gave_up_banners
         fi
         sleep "$CHECK_INTERVAL"
         return 0
@@ -513,7 +557,7 @@ run_iteration() {
     # Exception: if the user was idle for a while and just became active again,
     # assume they physically woke the laptop or returned to it. Give recovery
     # one more shot — the earlier failures may have been during clamshell or
-    # DarkWake, and a fresh banner now will actually be visible.
+    # DarkWake. notify_gave_up() decides whether a fresh banner is warranted.
     if (( recovery_failures >= MAX_RECOVERY_ATTEMPTS )); then
         if (( now_poll - last_hid_poll_at < HID_POLL_MIN_INTERVAL )); then
             sleep "$CHECK_INTERVAL"
@@ -572,6 +616,7 @@ run_iteration() {
             notify "$MSG_SELF_HEALED" "Glass"
             link_was_active=true
             recovery_failures=0
+            reset_gave_up_banners
             return 0
         fi
     fi
